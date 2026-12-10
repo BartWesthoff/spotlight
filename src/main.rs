@@ -170,8 +170,8 @@ fn search_items(items: &[Item], query: &str, home: &str) -> Vec<Item> {
     let query_l = query.to_lowercase();
     let tokens: Vec<&str> = query_l.split_whitespace().collect();
 
-    let mut matches: Vec<(i32, usize, &Item)> = Vec::new();
-    for item in items {
+    let mut matches: Vec<(i32, usize, &Item, usize)> = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
         let mut total: i32 = 0;
         let mut ok = true;
         for token in &tokens {
@@ -195,18 +195,23 @@ fn search_items(items: &[Item], query: &str, home: &str) -> Vec<Item> {
         if query_l == item.name_l {
             total += 300;
         }
-        matches.push((total, item.name_l.len(), item));
+        matches.push((total, item.name_l.len(), item, idx));
     }
-    matches.sort_by(|a, b| {
+    let cmp = |a: &(i32, usize, &Item, usize), b: &(i32, usize, &Item, usize)| {
         b.0.cmp(&a.0)
             .then(a.1.cmp(&b.1))
             .then(a.2.name_l.cmp(&b.2.name_l))
             .then(a.2.path_l.cmp(&b.2.path_l))
-    });
-    matches.truncate(MAX_RESULTS);
+            .then(a.3.cmp(&b.3))
+    };
+    if matches.len() > MAX_RESULTS {
+        matches.select_nth_unstable_by(MAX_RESULTS - 1, cmp);
+        matches.truncate(MAX_RESULTS);
+    }
+    matches.sort_by(cmp);
     matches
         .into_iter()
-        .map(|(_, _, item)| item.clone())
+        .map(|(_, _, item, _)| item.clone())
         .collect()
 }
 
@@ -383,6 +388,8 @@ struct Inner {
     files: Vec<Item>,
     index: Vec<Item>,
     results: Vec<Item>,
+    cache_query: Option<String>,
+    cache_results: Vec<Item>,
     building: bool,
     built_at: Option<Instant>,
     grabbed: bool,
@@ -499,6 +506,8 @@ impl App {
                 files: Vec::new(),
                 index: apps,
                 results: Vec::new(),
+                cache_query: None,
+                cache_results: Vec::new(),
                 building: false,
                 built_at: None,
                 grabbed: false,
@@ -731,6 +740,8 @@ impl App {
                 inner.index = index;
                 inner.building = false;
                 inner.built_at = Some(Instant::now());
+                inner.cache_query = None;
+                inner.cache_results = Vec::new();
                 inner.index_rx = None;
             }
             if self.window.get_visible() {
@@ -765,11 +776,20 @@ impl App {
             let inner = self.inner.borrow();
             if query.is_empty() {
                 Vec::new()
+            } else if inner.cache_query.as_deref() == Some(query) {
+                inner.cache_results.clone()
             } else {
                 search_items(&inner.index, query, &self.home)
             }
         };
-        self.inner.borrow_mut().results = results.clone();
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.results = results.clone();
+            if !query.is_empty() {
+                inner.cache_query = Some(query.to_string());
+                inner.cache_results = results.clone();
+            }
+        }
 
         for item in &results {
             self.listbox.add(&self.make_row(item));
@@ -1074,11 +1094,41 @@ mod tests {
         let out = search_items(&items, "file12345", "/home/u");
         let elapsed = start.elapsed();
         eprintln!("search 130k items: {elapsed:?}, hits={}", out.len());
+        let start = Instant::now();
+        let broad = search_items(&items, "file1", "/home/u");
+        let elapsed_broad = start.elapsed();
+        eprintln!(
+            "broad search 130k items: {elapsed_broad:?}, hits={}",
+            broad.len()
+        );
+        assert_eq!(broad.len(), MAX_RESULTS);
+        assert!(
+            elapsed_broad < Duration::from_millis(400),
+            "broad too slow: {elapsed_broad:?}"
+        );
         assert!(!out.is_empty());
         assert!(
             elapsed < Duration::from_millis(400),
             "too slow: {elapsed:?}"
         );
+    }
+    #[test]
+    fn top60_selection_is_sorted() {
+        let items: Vec<Item> = (0..5000)
+            .map(|i| item(Kind::File, &format!("file{i}"), &format!("/home/u/file{i}")))
+            .collect();
+        let out = search_items(&items, "file", "/home/u");
+        assert_eq!(out.len(), MAX_RESULTS);
+        for pair in out.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            assert!(
+                a.name.len() < b.name.len() || (a.name.len() == b.name.len() && a.name < b.name),
+                "out of order: {} before {}",
+                a.name,
+                b.name
+            );
+        }
+        assert_eq!(out[0].name, "file0");
     }
     #[test]
     #[ignore = "needs a display: cargo test -- --ignored"]
