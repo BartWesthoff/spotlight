@@ -830,55 +830,95 @@ impl App {
                 search_items(&inner.index, query, &self.home)
             }
         };
-        let mut keep = 0;
-        {
+        let prev: Vec<Item> = {
             let mut inner = self.inner.borrow_mut();
-            if inner.live_rows.len() == inner.results.len() {
-                keep = inner
-                    .results
-                    .iter()
-                    .zip(&results)
-                    .take_while(|(a, b)| a == b)
-                    .count();
-            }
+            let prev = if inner.live_rows.len() == inner.results.len() {
+                inner.results.clone()
+            } else {
+                Vec::new()
+            };
             inner.results = results.clone();
             if !query.is_empty() {
                 inner.cache_query = Some(query.to_string());
                 inner.cache_results = results.clone();
             }
+            prev
+        };
+        // LCS over previous vs new results (both ≤60): rows whose item
+        // persists in relative order stay in the listbox untouched;
+        // only unmatched rows are removed/inserted.
+        let (n, m) = (prev.len(), results.len());
+        let mut dp = vec![vec![0u32; m + 1]; n + 1];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i][j] = if prev[i] == results[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
         }
-
-        let (mut old, spares) = {
+        let mut matched_new_of_old: Vec<Option<usize>> = vec![None; n];
+        {
+            let (mut i, mut j) = (0, 0);
+            while i < n && j < m {
+                if prev[i] == results[j] {
+                    matched_new_of_old[i] = Some(j);
+                    i += 1;
+                    j += 1;
+                } else if dp[i + 1][j] >= dp[i][j + 1] {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
+        }
+        let (old, spares) = {
             let mut inner = self.inner.borrow_mut();
             (
                 std::mem::take(&mut inner.live_rows),
                 std::mem::take(&mut inner.row_pool),
             )
         };
-        let keep = keep.min(old.len()).min(results.len());
-        let mut live: Vec<RowWidgets> = old.drain(..keep).collect();
-        for w in &old {
-            self.listbox.remove(&w.row);
-        }
+        let aligned = old.len() == n;
+        let mut slots: Vec<Option<RowWidgets>> = (0..m).map(|_| None).collect();
         let mut pool = spares;
-        pool.extend(old);
-        for item in &results[keep..] {
-            let w = match pool.pop() {
-                Some(w) => {
-                    self.fill_row(&w, item);
-                    w
+        for (oi, w) in old.into_iter().enumerate() {
+            match matched_new_of_old
+                .get(oi)
+                .copied()
+                .flatten()
+                .filter(|_| aligned)
+            {
+                Some(nj) => slots[nj] = Some(w),
+                None => {
+                    self.listbox.remove(&w.row);
+                    pool.push(w);
                 }
-                None => self.make_row_widgets(item),
-            };
-            self.listbox.add(&w.row);
-            live.push(w);
+            }
         }
+        for j in 0..m {
+            if slots[j].is_none() {
+                let w = match pool.pop() {
+                    Some(w) => {
+                        self.fill_row(&w, &results[j]);
+                        w
+                    }
+                    None => self.make_row_widgets(&results[j]),
+                };
+                self.listbox.insert(&w.row, j as i32);
+                slots[j] = Some(w);
+            }
+        }
+        let live: Vec<RowWidgets> = slots
+            .into_iter()
+            .map(|s| s.expect("diff slot filled"))
+            .collect();
         {
             let mut inner = self.inner.borrow_mut();
             inner.live_rows = live;
             inner.row_pool = pool;
         }
-
         self.scrolled.set_visible(!results.is_empty());
         self.update_size(results.len() as i32);
         if query.is_empty() {
@@ -1233,7 +1273,7 @@ mod tests {
     }
     #[test]
     #[ignore = "bench needs a display: cargo test -- --ignored"]
-    fn bench_render_and_trigram() {
+    fn bench_render() {
         gtk::init().expect("needs DISPLAY");
         let (_tx, rx) = channel();
         let app = App::new(rx);
@@ -1272,46 +1312,28 @@ mod tests {
         }
         let render_avg = start.elapsed() / 30;
         eprintln!("render 60 rows avg: {render_avg:?}");
-        let items: Vec<Item> = (0..130_000)
-            .map(|i| {
-                item(
-                    Kind::File,
-                    &format!("file{i}.txt"),
-                    &format!("/home/u/dir{}/file{i}.txt", i % 500),
-                )
-            })
-            .collect();
+        let typed = [
+            "f", "fi", "fil", "file", "file1", "file12", "file123", "file1234",
+        ];
         let start = Instant::now();
-        let mut grams: HashMap<[u8; 3], Vec<u32>> = HashMap::new();
-        for (idx, it) in items.iter().enumerate() {
-            let bytes = it.name_l.as_bytes();
-            if bytes.len() >= 3 {
-                for w in bytes.windows(3) {
-                    grams
-                        .entry([w[0], w[1], w[2]])
-                        .or_default()
-                        .push(idx as u32);
-                }
+        for i in 0..32 {
+            app.render(typed[i % typed.len()]);
+        }
+        let typing_avg = start.elapsed() / 32;
+        eprintln!("render typing seq avg: {typing_avg:?}");
+        app.render("file12");
+        {
+            let inner = app.inner.borrow();
+            assert_eq!(app.listbox.children().len(), inner.results.len());
+            assert_eq!(inner.live_rows.len(), inner.results.len());
+            for (i, w) in inner.live_rows.iter().enumerate() {
+                assert_eq!(w.title.text(), inner.results[i].name.as_str());
+                let gtk_row = app
+                    .listbox
+                    .row_at_index(i as i32)
+                    .expect("gtk row at index");
+                assert_eq!(gtk_row.as_ptr(), w.row.as_ptr());
             }
         }
-        let build = start.elapsed();
-        let start = Instant::now();
-        let cand = grams.get(b"fil").map(|v| v.len()).unwrap_or(0);
-        let lookup = start.elapsed();
-        let start = Instant::now();
-        let token = b"file1";
-        let subseq_hits = items
-            .iter()
-            .filter(|it| {
-                let mut rest = it.name_l.bytes();
-                token.iter().all(|&tc| rest.by_ref().any(|nc| nc == tc))
-            })
-            .count();
-        let subseq_scan = start.elapsed();
-        eprintln!(
-            "trigram build: {build:?} postings={} mem~{}MB; 'fil' candidates={cand} lookup={lookup:?}; byte-subseq scan hits={subseq_hits} in {subseq_scan:?}",
-            grams.values().map(|v| v.len()).sum::<usize>(),
-            grams.values().map(|v| v.len()).sum::<usize>() * 4 / 1_000_000,
-        );
     }
 }
