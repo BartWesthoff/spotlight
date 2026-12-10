@@ -1,0 +1,13 @@
+[package]
+name = "spotlight"
+version = "1.0.0"
+edition = "2021"
+description = "Spotlight-style launcher for XFCE: search applications, files and folders"
+license = "MIT"
+
+[dependencies]
+gtk = "0.18"
+
+[profile.release]
+lto = true
+strip = true
