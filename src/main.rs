@@ -147,6 +147,88 @@ impl Item {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Freq {
+    count: u32,
+    last: u64,
+}
+
+type FreqMap = HashMap<String, Freq>;
+
+fn frecency_boost(f: &Freq, now: u64) -> i32 {
+    if f.count == 0 {
+        return 0;
+    }
+    let count_boost = ((25.0 * (1.0 + f.count as f64).log2()) as i32).min(250);
+    let age = now.saturating_sub(f.last);
+    let recency = if age < 3_600 {
+        100
+    } else if age < 86_400 {
+        50
+    } else if age < 7 * 86_400 {
+        20
+    } else {
+        0
+    };
+    count_boost + recency
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn freq_path() -> PathBuf {
+    let base = match std::env::var("XDG_DATA_HOME") {
+        Ok(v) if !v.is_empty() => PathBuf::from(v),
+        _ => PathBuf::from(home_dir()).join(".local/share"),
+    };
+    base.join("spotlight").join("frecency.tsv")
+}
+
+fn parse_freq(text: &str) -> FreqMap {
+    let mut map = FreqMap::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(count), Some(last), Some(key)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let (Ok(count), Ok(last)) = (count.parse::<u32>(), last.parse::<u64>()) {
+            if !key.is_empty() {
+                map.insert(key.to_string(), Freq { count, last });
+            }
+        }
+    }
+    map
+}
+
+fn format_freq(map: &FreqMap) -> String {
+    let mut entries: Vec<(&String, &Freq)> = map.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let mut out = String::new();
+    for (key, f) in entries {
+        out.push_str(&format!("{}\t{}\t{}\n", f.count, f.last, key));
+    }
+    out
+}
+
+fn load_freq() -> FreqMap {
+    match std::fs::read_to_string(freq_path()) {
+        Ok(text) => parse_freq(&text),
+        Err(_) => FreqMap::new(),
+    }
+}
+
+fn save_freq(map: &FreqMap) {
+    let path = freq_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, format_freq(map));
+}
 
 fn score_token(token: &str, name_l: &str, path_l: &str) -> Option<i32> {
     if token == name_l {
@@ -189,6 +271,8 @@ fn collect_matches<'a>(
     offset: usize,
     tokens: &[&str],
     query_l: &str,
+    freq: &FreqMap,
+    now: u64,
 ) -> Vec<(i32, usize, &'a Item, usize)> {
     let mut matches = Vec::new();
     for (i, item) in items.iter().enumerate() {
@@ -209,6 +293,9 @@ fn collect_matches<'a>(
         if item.kind == Kind::App {
             total += 60;
         }
+        if let Some(f) = freq.get(&*item.path) {
+            total += frecency_boost(f, now);
+        }
         if item.name_l().starts_with('.') {
             total -= 120;
         }
@@ -221,6 +308,10 @@ fn collect_matches<'a>(
 }
 
 fn search_items(items: &[Item], query: &str, home: &str) -> Vec<Item> {
+    search_scored(items, query, home, &FreqMap::new(), 0)
+}
+
+fn search_scored(items: &[Item], query: &str, home: &str, freq: &FreqMap, now: u64) -> Vec<Item> {
     let query = query.trim();
     if query.is_empty() {
         return Vec::new();
@@ -242,7 +333,9 @@ fn search_items(items: &[Item], query: &str, home: &str) -> Vec<Item> {
                     .map(|(i, c)| {
                         let tokens = &tokens;
                         let query_l = &query_l;
-                        s.spawn(move || collect_matches(c, i * chunk, tokens, &query_l))
+                        let freq = freq;
+                        let now = now;
+                        s.spawn(move || collect_matches(c, i * chunk, tokens, &query_l, freq, now))
                     })
                     .collect();
                 handles
@@ -251,10 +344,10 @@ fn search_items(items: &[Item], query: &str, home: &str) -> Vec<Item> {
                     .collect()
             })
         } else {
-            collect_matches(items, 0, &tokens, &query_l)
+            collect_matches(items, 0, &tokens, &query_l, freq, now)
         }
     } else {
-        collect_matches(items, 0, &tokens, &query_l)
+        collect_matches(items, 0, &tokens, &query_l, freq, now)
     };
     let cmp = |a: &(i32, usize, &Item, usize), b: &(i32, usize, &Item, usize)| {
         b.0.cmp(&a.0)
@@ -466,6 +559,7 @@ struct Inner {
     results: Vec<Item>,
     cache_query: Option<String>,
     cache_results: Vec<Item>,
+    freq: FreqMap,
     selected: usize,
     building: bool,
     built_at: Option<Instant>,
@@ -598,6 +692,7 @@ impl App {
                 results: Vec::new(),
                 cache_query: None,
                 cache_results: Vec::new(),
+                freq: load_freq(),
                 selected: 0,
                 building: false,
                 built_at: None,
@@ -882,7 +977,7 @@ impl App {
             } else if inner.cache_query.as_deref() == Some(query) {
                 inner.cache_results.clone()
             } else {
-                search_items(&inner.index, query, &self.home)
+                search_scored(&inner.index, query, &self.home, &inner.freq, now_unix())
             }
         };
         {
@@ -1140,7 +1235,23 @@ impl App {
         inner.results.get(inner.selected).cloned()
     }
 
+    fn record_launch(&self, item: &Item) {
+        if item.path.is_empty() {
+            return;
+        }
+        let snapshot = {
+            let mut inner = self.inner.borrow_mut();
+            let e = inner.freq.entry(item.path.to_string()).or_default();
+            e.count += 1;
+            e.last = now_unix();
+            inner.cache_query = None;
+            inner.freq.clone()
+        };
+        save_freq(&snapshot);
+    }
+
     fn launch(&self, item: &Item) {
+        self.record_launch(item);
         self.hide_window();
         if item.kind == Kind::App {
             if let Some(idx) = item.app_index {
@@ -1294,6 +1405,80 @@ mod tests {
             );
         }
         assert_eq!(out[0].display_name(), "file0");
+    }
+    #[test]
+    fn frecency_boost_shape() {
+        let now = 100_000_000;
+        assert_eq!(frecency_boost(&Freq::default(), now), 0);
+        let once = Freq {
+            count: 1,
+            last: now,
+        };
+        let many = Freq {
+            count: 100,
+            last: now,
+        };
+        assert!(frecency_boost(&many, now) > frecency_boost(&once, now));
+        let old = Freq {
+            count: 10,
+            last: now - 30 * 86_400,
+        };
+        let fresh = Freq {
+            count: 10,
+            last: now,
+        };
+        assert!(frecency_boost(&fresh, now) > frecency_boost(&old, now));
+    }
+
+    #[test]
+    fn frequent_wins_short_query_exact_still_wins() {
+        let now = 1_700_000_000;
+        let items = vec![
+            item(Kind::File, "file-manager", "/home/u/file-manager"),
+            item(Kind::File, "x-firefox", "/home/u/x-firefox"),
+            item(Kind::File, "chrome", "/home/u/chrome"),
+            item(Kind::File, "chrome-remote", "/home/u/chrome-remote"),
+        ];
+        let mut freq = FreqMap::new();
+        freq.insert(
+            "/home/u/x-firefox".into(),
+            Freq {
+                count: 20,
+                last: now,
+            },
+        );
+        freq.insert(
+            "/home/u/chrome-remote".into(),
+            Freq {
+                count: 1000,
+                last: now,
+            },
+        );
+        let out = search_scored(&items, "fi", "/home/u", &freq, now);
+        assert_eq!(out[0].display_name(), "x-firefox");
+        let out = search_scored(&items, "chrome", "/home/u", &freq, now);
+        assert_eq!(out[0].display_name(), "chrome");
+    }
+
+    #[test]
+    fn freq_persistence_roundtrip() {
+        let mut map = FreqMap::new();
+        map.insert(
+            "/home/u/chrome".into(),
+            Freq {
+                count: 7,
+                last: 123,
+            },
+        );
+        map.insert(
+            "Firefox".into(),
+            Freq {
+                count: 1,
+                last: 456,
+            },
+        );
+        assert_eq!(parse_freq(&format_freq(&map)), map);
+        assert!(parse_freq("garbage\n1\t2\tok\n").contains_key("ok"));
     }
     #[test]
     #[ignore = "bench needs a display: cargo test -- --ignored"]
