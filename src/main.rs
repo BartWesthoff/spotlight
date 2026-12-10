@@ -102,25 +102,25 @@ enum Kind {
     Folder,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Item {
     kind: Kind,
     name: String,
     path: String,
-    app: Option<gio::AppInfo>,
+    app_index: Option<usize>,
     name_l: String,
     path_l: String,
 }
 
 impl Item {
-    fn new(kind: Kind, name: String, path: String, app: Option<gio::AppInfo>) -> Self {
+    fn new(kind: Kind, name: String, path: String, app_index: Option<usize>) -> Self {
         Item {
             name_l: name.to_lowercase(),
             path_l: path.to_lowercase(),
             kind,
             name,
             path,
-            app,
+            app_index,
         }
     }
 }
@@ -161,20 +161,17 @@ fn expand_home(query: &str, home: &str) -> String {
     }
 }
 
-fn search_items(items: &[Item], query: &str, home: &str) -> Vec<Item> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Vec::new();
-    }
-    let query = expand_home(query, home);
-    let query_l = query.to_lowercase();
-    let tokens: Vec<&str> = query_l.split_whitespace().collect();
-
-    let mut matches: Vec<(i32, usize, &Item, usize)> = Vec::new();
-    for (idx, item) in items.iter().enumerate() {
+fn collect_matches<'a>(
+    items: &'a [Item],
+    offset: usize,
+    tokens: &[&str],
+    query_l: &str,
+) -> Vec<(i32, usize, &'a Item, usize)> {
+    let mut matches = Vec::new();
+    for (i, item) in items.iter().enumerate() {
         let mut total: i32 = 0;
         let mut ok = true;
-        for token in &tokens {
+        for token in tokens {
             match score_token(token, &item.name_l, &item.path_l) {
                 Some(v) => total += v,
                 None => {
@@ -195,8 +192,47 @@ fn search_items(items: &[Item], query: &str, home: &str) -> Vec<Item> {
         if query_l == item.name_l {
             total += 300;
         }
-        matches.push((total, item.name_l.len(), item, idx));
+        matches.push((total, item.name_l.len(), item, offset + i));
     }
+    matches
+}
+
+fn search_items(items: &[Item], query: &str, home: &str) -> Vec<Item> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let query = expand_home(query, home);
+    let query_l = query.to_lowercase();
+    let tokens: Vec<&str> = query_l.split_whitespace().collect();
+
+    let mut matches: Vec<(i32, usize, &Item, usize)> = if items.len() >= 20_000 {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(4))
+            .unwrap_or(1);
+        if threads > 1 {
+            let chunk = items.len().div_ceil(threads);
+            thread::scope(|s| {
+                let handles: Vec<_> = items
+                    .chunks(chunk)
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let tokens = &tokens;
+                        let query_l = &query_l;
+                        s.spawn(move || collect_matches(c, i * chunk, tokens, &query_l))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().expect("search thread panicked"))
+                    .collect()
+            })
+        } else {
+            collect_matches(items, 0, &tokens, &query_l)
+        }
+    } else {
+        collect_matches(items, 0, &tokens, &query_l)
+    };
     let cmp = |a: &(i32, usize, &Item, usize), b: &(i32, usize, &Item, usize)| {
         b.0.cmp(&a.0)
             .then(a.1.cmp(&b.1))
@@ -242,18 +278,20 @@ fn socket_path() -> PathBuf {
     PathBuf::from(dir).join(format!("spotlight-{}.sock", current_uid()))
 }
 
-fn load_apps() -> Vec<Item> {
+fn load_apps() -> (Vec<Item>, Vec<gio::AppInfo>) {
     let mut apps = Vec::new();
+    let mut infos = Vec::new();
     for info in gio::AppInfo::all() {
         if !info.should_show() {
             continue;
         }
         let name = info.name().to_string();
         if !name.is_empty() {
-            apps.push(Item::new(Kind::App, name, String::new(), Some(info)));
+            apps.push(Item::new(Kind::App, name, String::new(), Some(infos.len())));
+            infos.push(info);
         }
     }
-    apps
+    (apps, infos)
 }
 
 fn which(prog: &str) -> Option<PathBuf> {
@@ -384,12 +422,21 @@ fn start_server(path: PathBuf) -> Receiver<()> {
     rx
 }
 
+struct RowWidgets {
+    row: gtk::ListBoxRow,
+    image: gtk::Image,
+    title: gtk::Label,
+    subtitle: gtk::Label,
+}
+
 struct Inner {
     files: Vec<Item>,
     index: Vec<Item>,
     results: Vec<Item>,
     cache_query: Option<String>,
     cache_results: Vec<Item>,
+    row_pool: Vec<RowWidgets>,
+    live_rows: Vec<RowWidgets>,
     building: bool,
     built_at: Option<Instant>,
     grabbed: bool,
@@ -408,6 +455,7 @@ struct App {
     socket_path: PathBuf,
     home: String,
     apps: Vec<Item>,
+    app_infos: Vec<gio::AppInfo>,
     inner: RefCell<Inner>,
 }
 
@@ -490,9 +538,10 @@ impl App {
         hint.set_margin_bottom(9);
         outer.pack_start(&hint, false, false, 0);
 
-        let apps = load_apps();
+        let (apps, app_infos) = load_apps();
         let app = Rc::new(App {
             apps: apps.clone(),
+            app_infos,
             window,
             entry,
             listbox,
@@ -508,6 +557,8 @@ impl App {
                 results: Vec::new(),
                 cache_query: None,
                 cache_results: Vec::new(),
+                row_pool: Vec::new(),
+                live_rows: Vec::new(),
                 building: false,
                 built_at: None,
                 grabbed: false,
@@ -769,9 +820,6 @@ impl App {
     }
 
     fn render(&self, query: &str) {
-        for row in self.listbox.children() {
-            self.listbox.remove(&row);
-        }
         let results: Vec<Item> = {
             let inner = self.inner.borrow();
             if query.is_empty() {
@@ -782,8 +830,17 @@ impl App {
                 search_items(&inner.index, query, &self.home)
             }
         };
+        let mut keep = 0;
         {
             let mut inner = self.inner.borrow_mut();
+            if inner.live_rows.len() == inner.results.len() {
+                keep = inner
+                    .results
+                    .iter()
+                    .zip(&results)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+            }
             inner.results = results.clone();
             if !query.is_empty() {
                 inner.cache_query = Some(query.to_string());
@@ -791,8 +848,35 @@ impl App {
             }
         }
 
-        for item in &results {
-            self.listbox.add(&self.make_row(item));
+        let (mut old, spares) = {
+            let mut inner = self.inner.borrow_mut();
+            (
+                std::mem::take(&mut inner.live_rows),
+                std::mem::take(&mut inner.row_pool),
+            )
+        };
+        let keep = keep.min(old.len()).min(results.len());
+        let mut live: Vec<RowWidgets> = old.drain(..keep).collect();
+        for w in &old {
+            self.listbox.remove(&w.row);
+        }
+        let mut pool = spares;
+        pool.extend(old);
+        for item in &results[keep..] {
+            let w = match pool.pop() {
+                Some(w) => {
+                    self.fill_row(&w, item);
+                    w
+                }
+                None => self.make_row_widgets(item),
+            };
+            self.listbox.add(&w.row);
+            live.push(w);
+        }
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.live_rows = live;
+            inner.row_pool = pool;
         }
 
         self.scrolled.set_visible(!results.is_empty());
@@ -813,7 +897,7 @@ impl App {
         }
     }
 
-    fn make_row(&self, item: &Item) -> gtk::ListBoxRow {
+    fn make_row_widgets(&self, item: &Item) -> RowWidgets {
         let row = gtk::ListBoxRow::new();
         row.set_size_request(-1, ROW_HEIGHT);
 
@@ -821,22 +905,19 @@ impl App {
         bx.set_margin_start(10);
         bx.set_margin_end(10);
 
-        let image = match self.icon_for(item) {
-            Some(pixbuf) => gtk::Image::from_pixbuf(Some(&pixbuf)),
-            None => gtk::Image::from_icon_name(Some("text-x-generic"), gtk::IconSize::Dnd),
-        };
+        let image = gtk::Image::from_icon_name(Some("text-x-generic"), gtk::IconSize::Dnd);
         image.set_size_request(28, 28);
         bx.pack_start(&image, false, false, 0);
 
         let labels = gtk::Box::new(gtk::Orientation::Vertical, 1);
         labels.set_valign(gtk::Align::Center);
 
-        let title = gtk::Label::new(Some(&item.name));
+        let title = gtk::Label::new(None::<&str>);
         title.set_xalign(0.0);
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         title.style_context().add_class("title");
 
-        let subtitle = gtk::Label::new(Some(&self.subtitle(item)));
+        let subtitle = gtk::Label::new(None::<&str>);
         subtitle.set_xalign(0.0);
         subtitle.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
         subtitle.style_context().add_class("subtitle");
@@ -847,7 +928,25 @@ impl App {
 
         row.add(&bx);
         row.show_all();
-        row
+        let w = RowWidgets {
+            row,
+            image,
+            title,
+            subtitle,
+        };
+        self.fill_row(&w, item);
+        w
+    }
+
+    fn fill_row(&self, w: &RowWidgets, item: &Item) {
+        match self.icon_for(item) {
+            Some(pixbuf) => w.image.set_from_pixbuf(Some(&pixbuf)),
+            None => w
+                .image
+                .set_from_icon_name(Some("text-x-generic"), gtk::IconSize::Dnd),
+        }
+        w.title.set_text(&item.name);
+        w.subtitle.set_text(&self.subtitle(item));
     }
 
     fn subtitle(&self, item: &Item) -> String {
@@ -875,7 +974,7 @@ impl App {
 
     fn icon_for(&self, item: &Item) -> Option<gtk::gdk_pixbuf::Pixbuf> {
         if item.kind == Kind::App {
-            let app = item.app.as_ref()?;
+            let app = self.app_infos.get(item.app_index?)?;
             let key = format!(
                 "app:{}",
                 app.id()
@@ -981,9 +1080,11 @@ impl App {
     fn launch(&self, item: &Item) {
         self.hide_window();
         if item.kind == Kind::App {
-            if let Some(app) = &item.app {
-                if let Err(e) = app.launch(&[], None::<&gio::AppLaunchContext>) {
-                    eprintln!("spotlight: cannot launch {}: {e}", item.name);
+            if let Some(idx) = item.app_index {
+                if let Some(app) = self.app_infos.get(idx) {
+                    if let Err(e) = app.launch(&[], None::<&gio::AppLaunchContext>) {
+                        eprintln!("spotlight: cannot launch {}: {e}", item.name);
+                    }
                 }
             }
             return;
@@ -1131,12 +1232,13 @@ mod tests {
         assert_eq!(out[0].name, "file0");
     }
     #[test]
-    #[ignore = "needs a display: cargo test -- --ignored"]
-    fn ui_render_smoke() {
+    #[ignore = "bench needs a display: cargo test -- --ignored"]
+    fn bench_render_and_trigram() {
         gtk::init().expect("needs DISPLAY");
         let (_tx, rx) = channel();
         let app = App::new(rx);
         App::wire(&app);
+        // smoke assertions (single Gtk init per process: fold GUI checks here)
         app.inner.borrow_mut().index = vec![
             item(Kind::File, "chrome", "/home/u/chrome"),
             item(Kind::Folder, "chromium", "/home/u/chromium"),
@@ -1145,9 +1247,7 @@ mod tests {
         app.entry.set_text("chr");
         let ctx = glib::MainContext::default();
         while ctx.iteration(false) {}
-        let inner = app.inner.borrow();
-        assert_eq!(inner.results.len(), 2);
-        drop(inner);
+        assert_eq!(app.inner.borrow().results.len(), 2);
         assert_eq!(app.listbox.children().len(), 2);
         assert_eq!(
             app.hint.text(),
@@ -1156,5 +1256,62 @@ mod tests {
         assert_eq!(app.selected_item().expect("selection").name, "chrome");
         app.show_window();
         assert_eq!(app.entry.text(), "");
+        app.inner.borrow_mut().index = (0..200)
+            .map(|i| {
+                item(
+                    Kind::File,
+                    &format!("file{i}"),
+                    &format!("/home/u/file{i}.txt"),
+                )
+            })
+            .collect();
+        app.render("file");
+        let start = Instant::now();
+        for i in 0..30 {
+            app.render(["file", "file1", "file12"][i % 3]);
+        }
+        let render_avg = start.elapsed() / 30;
+        eprintln!("render 60 rows avg: {render_avg:?}");
+        let items: Vec<Item> = (0..130_000)
+            .map(|i| {
+                item(
+                    Kind::File,
+                    &format!("file{i}.txt"),
+                    &format!("/home/u/dir{}/file{i}.txt", i % 500),
+                )
+            })
+            .collect();
+        let start = Instant::now();
+        let mut grams: HashMap<[u8; 3], Vec<u32>> = HashMap::new();
+        for (idx, it) in items.iter().enumerate() {
+            let bytes = it.name_l.as_bytes();
+            if bytes.len() >= 3 {
+                for w in bytes.windows(3) {
+                    grams
+                        .entry([w[0], w[1], w[2]])
+                        .or_default()
+                        .push(idx as u32);
+                }
+            }
+        }
+        let build = start.elapsed();
+        let start = Instant::now();
+        let cand = grams.get(b"fil").map(|v| v.len()).unwrap_or(0);
+        let lookup = start.elapsed();
+        let start = Instant::now();
+        let token = b"file1";
+        let subseq_hits = items
+            .iter()
+            .filter(|it| {
+                let mut rest = it.name_l.bytes();
+                token.iter().all(|&tc| rest.by_ref().any(|nc| nc == tc))
+            })
+            .count();
+        let subseq_scan = start.elapsed();
+        eprintln!(
+            "trigram build: {build:?} postings={} mem~{}MB; 'fil' candidates={cand} lookup={lookup:?}; byte-subseq scan hits={subseq_hits} in {subseq_scan:?}",
+            grams.values().map(|v| v.len()).sum::<usize>(),
+            grams.values().map(|v| v.len()).sum::<usize>() * 4 / 1_000_000,
+        );
     }
 }
