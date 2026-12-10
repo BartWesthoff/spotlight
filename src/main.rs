@@ -26,6 +26,7 @@ const VISIBLE_ROWS: i32 = 8;
 const ROW_HEIGHT: i32 = 54;
 const BASE_HEIGHT: i32 = 104;
 const INDEX_REFRESH_SECS: u64 = 300;
+static DRAW_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 // Directories that add noise or cost without being useful search targets.
 const EXCLUDES: &[&str] = &[
@@ -40,6 +41,8 @@ const EXCLUDES: &[&str] = &[
     ".thunderbird",
     ".npm",
     ".cargo/registry",
+    "target",
+    "gtkroot",
 ];
 
 // Generated/binary artifacts: pollute results, rarely opened from a launcher.
@@ -102,25 +105,45 @@ enum Kind {
     Folder,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Item {
     kind: Kind,
-    name: String,
-    path: String,
     app_index: Option<usize>,
-    name_l: String,
-    path_l: String,
+    path: Box<str>,
+    // name_l + '\0' + path_l packed in one allocation; sep = index of '\0'.
+    lower: Box<str>,
+    sep: u32,
 }
 
 impl Item {
     fn new(kind: Kind, name: String, path: String, app_index: Option<usize>) -> Self {
+        let name_l = name.to_lowercase();
+        let sep = name_l.len() as u32;
+        let mut lower = String::with_capacity(name_l.len() + 1 + path.len());
+        lower.push_str(&name_l);
+        lower.push('\0');
+        lower.push_str(&path.to_lowercase());
         Item {
-            name_l: name.to_lowercase(),
-            path_l: path.to_lowercase(),
             kind,
-            name,
-            path,
             app_index,
+            path: path.into_boxed_str(),
+            lower: lower.into_boxed_str(),
+            sep,
+        }
+    }
+
+    fn name_l(&self) -> &str {
+        &self.lower[..self.sep as usize]
+    }
+
+    fn path_l(&self) -> &str {
+        &self.lower[self.sep as usize + 1..]
+    }
+
+    fn display_name(&self) -> &str {
+        match self.path.rfind('/') {
+            Some(i) if i + 1 < self.path.len() => &self.path[i + 1..],
+            _ => &self.path,
         }
     }
 }
@@ -172,7 +195,7 @@ fn collect_matches<'a>(
         let mut total: i32 = 0;
         let mut ok = true;
         for token in tokens {
-            match score_token(token, &item.name_l, &item.path_l) {
+            match score_token(token, item.name_l(), item.path_l()) {
                 Some(v) => total += v,
                 None => {
                     ok = false;
@@ -186,13 +209,13 @@ fn collect_matches<'a>(
         if item.kind == Kind::App {
             total += 60;
         }
-        if item.name_l.starts_with('.') {
+        if item.name_l().starts_with('.') {
             total -= 120;
         }
-        if query_l == item.name_l {
+        if query_l == item.name_l() {
             total += 300;
         }
-        matches.push((total, item.name_l.len(), item, offset + i));
+        matches.push((total, item.name_l().len(), item, offset + i));
     }
     matches
 }
@@ -236,8 +259,8 @@ fn search_items(items: &[Item], query: &str, home: &str) -> Vec<Item> {
     let cmp = |a: &(i32, usize, &Item, usize), b: &(i32, usize, &Item, usize)| {
         b.0.cmp(&a.0)
             .then(a.1.cmp(&b.1))
-            .then(a.2.name_l.cmp(&b.2.name_l))
-            .then(a.2.path_l.cmp(&b.2.path_l))
+            .then(a.2.name_l().cmp(b.2.name_l()))
+            .then(a.2.path_l().cmp(b.2.path_l()))
             .then(a.3.cmp(&b.3))
     };
     if matches.len() > MAX_RESULTS {
@@ -278,6 +301,15 @@ fn socket_path() -> PathBuf {
     PathBuf::from(dir).join(format!("spotlight-{}.sock", current_uid()))
 }
 
+fn trim_malloc() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
 fn load_apps() -> (Vec<Item>, Vec<gio::AppInfo>) {
     let mut apps = Vec::new();
     let mut infos = Vec::new();
@@ -287,7 +319,7 @@ fn load_apps() -> (Vec<Item>, Vec<gio::AppInfo>) {
         }
         let name = info.name().to_string();
         if !name.is_empty() {
-            apps.push(Item::new(Kind::App, name, String::new(), Some(infos.len())));
+            apps.push(Item::new(Kind::App, name.clone(), name, Some(infos.len())));
             infos.push(info);
         }
     }
@@ -347,6 +379,16 @@ fn load_files(home: &str, user: &str) -> Vec<FileData> {
         }
     };
 
+    // Drain stdout concurrently: fd output far exceeds the pipe buffer,
+    // waiting for exit before reading would deadlock until the timeout.
+    let (out_tx, out_rx) = channel::<String>();
+    if let Some(mut stdout) = child.stdout.take() {
+        thread::spawn(move || {
+            let mut s = String::new();
+            let _ = stdout.read_to_string(&mut s);
+            let _ = out_tx.send(s);
+        });
+    }
     // Same 30s budget as the Python version.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -363,10 +405,7 @@ fn load_files(home: &str, user: &str) -> Vec<FileData> {
         }
     }
     let _ = child.wait();
-    let mut out = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_string(&mut out);
-    }
+    let out = out_rx.recv().unwrap_or_default();
 
     let mut files = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -422,21 +461,12 @@ fn start_server(path: PathBuf) -> Receiver<()> {
     rx
 }
 
-struct RowWidgets {
-    row: gtk::ListBoxRow,
-    image: gtk::Image,
-    title: gtk::Label,
-    subtitle: gtk::Label,
-}
-
 struct Inner {
-    files: Vec<Item>,
     index: Vec<Item>,
     results: Vec<Item>,
     cache_query: Option<String>,
     cache_results: Vec<Item>,
-    row_pool: Vec<RowWidgets>,
-    live_rows: Vec<RowWidgets>,
+    selected: usize,
     building: bool,
     built_at: Option<Instant>,
     grabbed: bool,
@@ -447,7 +477,9 @@ struct Inner {
 struct App {
     window: gtk::Window,
     entry: gtk::Entry,
-    listbox: gtk::ListBox,
+    canvas: gtk::DrawingArea,
+    title_font: gtk::pango::FontDescription,
+    subtitle_font: gtk::pango::FontDescription,
     scrolled: gtk::ScrolledWindow,
     hint: gtk::Label,
     icon_theme: gtk::IconTheme,
@@ -526,11 +558,10 @@ impl App {
         scrolled.set_visible(false);
         outer.pack_start(&scrolled, true, true, 0);
 
-        let listbox = gtk::ListBox::new();
-        listbox.set_widget_name("list");
-        listbox.set_selection_mode(gtk::SelectionMode::Single);
-        listbox.set_activate_on_single_click(true);
-        scrolled.add(&listbox);
+        let canvas = gtk::DrawingArea::new();
+        canvas.set_size_request(-1, 0);
+        scrolled.add(&canvas);
+        canvas.set_visible(true);
 
         let hint = gtk::Label::new(Some("Type to search apps, files and folders"));
         hint.set_widget_name("hint");
@@ -544,7 +575,18 @@ impl App {
             app_infos,
             window,
             entry,
-            listbox,
+            canvas,
+            title_font: {
+                let mut f = gtk::pango::FontDescription::from_string("Sans 14");
+                f.set_size(14 * gtk::pango::SCALE * 3 / 4);
+                f.set_weight(gtk::pango::Weight::Semibold);
+                f
+            },
+            subtitle_font: {
+                let mut f = gtk::pango::FontDescription::from_string("Sans 11");
+                f.set_size(11 * gtk::pango::SCALE * 3 / 4);
+                f
+            },
             scrolled,
             hint,
             icon_theme,
@@ -552,13 +594,11 @@ impl App {
             socket_path: socket_path(),
             home: home_dir(),
             inner: RefCell::new(Inner {
-                files: Vec::new(),
                 index: apps,
                 results: Vec::new(),
                 cache_query: None,
                 cache_results: Vec::new(),
-                row_pool: Vec::new(),
-                live_rows: Vec::new(),
+                selected: 0,
                 building: false,
                 built_at: None,
                 grabbed: false,
@@ -589,13 +629,28 @@ impl App {
         }
         {
             let app = Rc::clone(app);
-            let listbox = app.listbox.clone();
-            listbox.connect_row_activated(move |_, row| {
-                let idx = row.index();
-                let item = app.inner.borrow().results.get(idx as usize).cloned();
-                if let Some(item) = item {
-                    app.launch(&item);
+            let canvas = app.canvas.clone();
+            canvas.connect_draw(move |widget, cr| app.draw_rows(widget, cr));
+        }
+        {
+            let app = Rc::clone(app);
+            let canvas = app.canvas.clone();
+            canvas.connect_button_press_event(move |_widget, event| {
+                if event.button() != 1 {
+                    return glib::Propagation::Proceed;
                 }
+                let (_x, y) = event.position();
+                if y < 0.0 {
+                    return glib::Propagation::Proceed;
+                }
+                let row = (y / ROW_HEIGHT as f64).floor() as usize;
+                let item = app.inner.borrow().results.get(row).cloned();
+                if let Some(item) = item {
+                    app.inner.borrow_mut().selected = row;
+                    app.launch(&item);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
             });
         }
         {
@@ -749,7 +804,6 @@ impl App {
         self.ungrab();
         self.window.hide();
         self.entry.set_text("");
-        self.listbox.unselect_all();
     }
 
     fn rebuild_index(&self) {
@@ -782,13 +836,14 @@ impl App {
         if let Some(file_data) = finished {
             {
                 let mut inner = self.inner.borrow_mut();
-                inner.files = file_data
+                let files: Vec<Item> = file_data
                     .into_iter()
                     .map(|(kind, name, path)| Item::new(kind, name, path, None))
                     .collect();
                 let mut index = self.apps.clone();
-                index.extend(inner.files.iter().cloned());
+                index.extend(files);
                 inner.index = index;
+                trim_malloc();
                 inner.building = false;
                 inner.built_at = Some(Instant::now());
                 inner.cache_query = None;
@@ -830,95 +885,18 @@ impl App {
                 search_items(&inner.index, query, &self.home)
             }
         };
-        let prev: Vec<Item> = {
+        {
             let mut inner = self.inner.borrow_mut();
-            let prev = if inner.live_rows.len() == inner.results.len() {
-                inner.results.clone()
-            } else {
-                Vec::new()
-            };
             inner.results = results.clone();
+            inner.selected = 0;
             if !query.is_empty() {
                 inner.cache_query = Some(query.to_string());
                 inner.cache_results = results.clone();
             }
-            prev
-        };
-        // LCS over previous vs new results (both ≤60): rows whose item
-        // persists in relative order stay in the listbox untouched;
-        // only unmatched rows are removed/inserted.
-        let (n, m) = (prev.len(), results.len());
-        let mut dp = vec![vec![0u32; m + 1]; n + 1];
-        for i in (0..n).rev() {
-            for j in (0..m).rev() {
-                dp[i][j] = if prev[i] == results[j] {
-                    dp[i + 1][j + 1] + 1
-                } else {
-                    dp[i + 1][j].max(dp[i][j + 1])
-                };
-            }
         }
-        let mut matched_new_of_old: Vec<Option<usize>> = vec![None; n];
-        {
-            let (mut i, mut j) = (0, 0);
-            while i < n && j < m {
-                if prev[i] == results[j] {
-                    matched_new_of_old[i] = Some(j);
-                    i += 1;
-                    j += 1;
-                } else if dp[i + 1][j] >= dp[i][j + 1] {
-                    i += 1;
-                } else {
-                    j += 1;
-                }
-            }
-        }
-        let (old, spares) = {
-            let mut inner = self.inner.borrow_mut();
-            (
-                std::mem::take(&mut inner.live_rows),
-                std::mem::take(&mut inner.row_pool),
-            )
-        };
-        let aligned = old.len() == n;
-        let mut slots: Vec<Option<RowWidgets>> = (0..m).map(|_| None).collect();
-        let mut pool = spares;
-        for (oi, w) in old.into_iter().enumerate() {
-            match matched_new_of_old
-                .get(oi)
-                .copied()
-                .flatten()
-                .filter(|_| aligned)
-            {
-                Some(nj) => slots[nj] = Some(w),
-                None => {
-                    self.listbox.remove(&w.row);
-                    pool.push(w);
-                }
-            }
-        }
-        for j in 0..m {
-            if slots[j].is_none() {
-                let w = match pool.pop() {
-                    Some(w) => {
-                        self.fill_row(&w, &results[j]);
-                        w
-                    }
-                    None => self.make_row_widgets(&results[j]),
-                };
-                self.listbox.insert(&w.row, j as i32);
-                slots[j] = Some(w);
-            }
-        }
-        let live: Vec<RowWidgets> = slots
-            .into_iter()
-            .map(|s| s.expect("diff slot filled"))
-            .collect();
-        {
-            let mut inner = self.inner.borrow_mut();
-            inner.live_rows = live;
-            inner.row_pool = pool;
-        }
+        self.canvas
+            .set_size_request(-1, results.len() as i32 * ROW_HEIGHT);
+        self.canvas.queue_draw();
         self.scrolled.set_visible(!results.is_empty());
         self.update_size(results.len() as i32);
         if query.is_empty() {
@@ -929,71 +907,122 @@ impl App {
             self.hint
                 .set_text("Up/Down navigate    Enter open    Esc close");
         }
-        if !results.is_empty() {
-            self.listbox.show_all();
-            if let Some(row) = self.listbox.row_at_index(0) {
-                self.listbox.select_row(Some(&row));
+    }
+
+    fn draw_rows(&self, widget: &gtk::DrawingArea, cr: &gtk::cairo::Context) -> glib::Propagation {
+        let alloc = widget.allocation();
+        let width = alloc.width() as f64;
+        let (_x1, clip_y1, _x2, clip_y2) =
+            cr.clip_extents().unwrap_or((0.0, 0.0, f64::MAX, f64::MAX));
+        DRAW_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let inner = self.inner.borrow();
+        for (i, item) in inner.results.iter().enumerate() {
+            let y = i as f64 * ROW_HEIGHT as f64;
+            if y + (ROW_HEIGHT as f64) < clip_y1 || y > clip_y2 {
+                continue;
             }
+            if i == inner.selected {
+                cr.set_source_rgba(0.227, 0.227, 0.271, 1.0);
+                let r = 9.0;
+                let (rx, ry, rw, rh) = (2.0, y + 1.0, width - 4.0, ROW_HEIGHT as f64 - 2.0);
+                cr.new_path();
+                cr.move_to(rx + r, ry);
+                cr.line_to(rx + rw - r, ry);
+                cr.arc(rx + rw - r, ry + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
+                cr.line_to(rx + rw, ry + rh - r);
+                cr.arc(
+                    rx + rw - r,
+                    ry + rh - r,
+                    r,
+                    0.0,
+                    std::f64::consts::FRAC_PI_2,
+                );
+                cr.line_to(rx + r, ry + rh);
+                cr.arc(
+                    rx + r,
+                    ry + rh - r,
+                    r,
+                    std::f64::consts::FRAC_PI_2,
+                    std::f64::consts::PI,
+                );
+                cr.line_to(rx, ry + r);
+                cr.arc(
+                    rx + r,
+                    ry + r,
+                    r,
+                    std::f64::consts::PI,
+                    3.0 * std::f64::consts::FRAC_PI_2,
+                );
+                cr.close_path();
+                let _ = cr.fill();
+            }
+            if let Some(pixbuf) = self.icon_for(item) {
+                cr.set_source_pixbuf(&pixbuf, 10.0, y + 13.0);
+                let _ = cr.paint();
+            }
+            let text_w = width - 60.0;
+            self.draw_text(
+                widget,
+                cr,
+                item.display_name(),
+                &self.title_font,
+                (0.949, 0.949, 0.969),
+                50.0,
+                y + 9.0,
+                text_w,
+                gtk::pango::EllipsizeMode::End,
+            );
+            self.draw_text(
+                widget,
+                cr,
+                &self.subtitle(item),
+                &self.subtitle_font,
+                (0.565, 0.565, 0.612),
+                50.0,
+                y + 30.0,
+                text_w,
+                gtk::pango::EllipsizeMode::Middle,
+            );
         }
+        glib::Propagation::Proceed
     }
 
-    fn make_row_widgets(&self, item: &Item) -> RowWidgets {
-        let row = gtk::ListBoxRow::new();
-        row.set_size_request(-1, ROW_HEIGHT);
-
-        let bx = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        bx.set_margin_start(10);
-        bx.set_margin_end(10);
-
-        let image = gtk::Image::from_icon_name(Some("text-x-generic"), gtk::IconSize::Dnd);
-        image.set_size_request(28, 28);
-        bx.pack_start(&image, false, false, 0);
-
-        let labels = gtk::Box::new(gtk::Orientation::Vertical, 1);
-        labels.set_valign(gtk::Align::Center);
-
-        let title = gtk::Label::new(None::<&str>);
-        title.set_xalign(0.0);
-        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        title.style_context().add_class("title");
-
-        let subtitle = gtk::Label::new(None::<&str>);
-        subtitle.set_xalign(0.0);
-        subtitle.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-        subtitle.style_context().add_class("subtitle");
-
-        labels.pack_start(&title, false, false, 0);
-        labels.pack_start(&subtitle, false, false, 0);
-        bx.pack_start(&labels, true, true, 0);
-
-        row.add(&bx);
-        row.show_all();
-        let w = RowWidgets {
-            row,
-            image,
-            title,
-            subtitle,
-        };
-        self.fill_row(&w, item);
-        w
-    }
-
-    fn fill_row(&self, w: &RowWidgets, item: &Item) {
-        match self.icon_for(item) {
-            Some(pixbuf) => w.image.set_from_pixbuf(Some(&pixbuf)),
-            None => w
-                .image
-                .set_from_icon_name(Some("text-x-generic"), gtk::IconSize::Dnd),
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text(
+        &self,
+        widget: &gtk::DrawingArea,
+        cr: &gtk::cairo::Context,
+        text: &str,
+        font: &gtk::pango::FontDescription,
+        color: (f64, f64, f64),
+        x: f64,
+        y: f64,
+        width: f64,
+        ellipsize: gtk::pango::EllipsizeMode,
+    ) {
+        #[link(name = "pangocairo-1.0")]
+        extern "C" {
+            fn pango_cairo_show_layout(cr: *mut std::ffi::c_void, layout: *mut std::ffi::c_void);
         }
-        w.title.set_text(&item.name);
-        w.subtitle.set_text(&self.subtitle(item));
+        let layout = widget.create_pango_layout(Some(text));
+        layout.set_font_description(Some(font));
+        layout.set_width((width * gtk::pango::SCALE as f64) as i32);
+        layout.set_ellipsize(ellipsize);
+        cr.set_source_rgba(color.0, color.1, color.2, 1.0);
+        cr.move_to(x, y);
+        unsafe {
+            pango_cairo_show_layout(
+                cr.to_raw_none() as *mut _,
+                <gtk::pango::Layout as gtk::glib::object::ObjectType>::as_ptr(&layout) as *mut _,
+            )
+        }
     }
 
     fn subtitle(&self, item: &Item) -> String {
         if item.kind == Kind::App {
             return "Application".to_string();
         }
-        let parent = Path::new(&item.path)
+        let parent = Path::new(&*item.path)
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
@@ -1019,7 +1048,7 @@ impl App {
                 "app:{}",
                 app.id()
                     .map(|i| i.to_string())
-                    .unwrap_or_else(|| item.name.clone())
+                    .unwrap_or_else(|| item.display_name().to_string())
             );
             let icon = app.icon()?;
             return self.lookup_icon(&key, &icon, "application-x-executable");
@@ -1028,7 +1057,7 @@ impl App {
             let icon = gio::ThemedIcon::new("folder");
             return self.lookup_icon("folder", &icon, "folder");
         }
-        let (mime, _) = gio::content_type_guess(Some(&item.path), &[]);
+        let (mime, _) = gio::content_type_guess(Some(&*item.path), &[]);
         let key = format!("mime:{mime}");
         let icon = gio::content_type_get_icon(&mime);
         self.lookup_icon(&key, &icon, "text-x-generic")
@@ -1084,37 +1113,31 @@ impl App {
     }
 
     fn move_selection(&self, delta: i32) {
-        let rows = self.listbox.children();
-        if rows.is_empty() {
-            return;
-        }
-        let current = match self.listbox.selected_row() {
-            Some(row) => row.index(),
-            None => 0,
+        let next = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.results.is_empty() {
+                return;
+            }
+            let cur = inner.selected as i32;
+            let next = (cur + delta).clamp(0, inner.results.len() as i32 - 1);
+            inner.selected = next as usize;
+            next as usize
         };
-        let index = (current + delta).clamp(0, rows.len() as i32 - 1);
-        let row = &rows[index as usize];
-        let list_row: &gtk::ListBoxRow = row.downcast_ref().expect("row");
-        self.listbox.select_row(Some(list_row));
-
         let adjustment = self.scrolled.vadjustment();
-        let alloc = list_row.allocation();
         let top = adjustment.value();
         let page = adjustment.page_size();
-        if (alloc.y() as f64) < top {
-            adjustment.set_value(alloc.y() as f64);
-        } else if (alloc.y() + alloc.height()) as f64 > top + page {
-            adjustment.set_value((alloc.y() + alloc.height()) as f64 - page);
+        let y0 = next as f64 * ROW_HEIGHT as f64;
+        if y0 < top {
+            adjustment.set_value(y0);
+        } else if y0 + ROW_HEIGHT as f64 > top + page {
+            adjustment.set_value(y0 + ROW_HEIGHT as f64 - page);
         }
+        self.canvas.queue_draw();
     }
 
     fn selected_item(&self) -> Option<Item> {
-        let row = self.listbox.selected_row()?;
-        self.inner
-            .borrow()
-            .results
-            .get(row.index() as usize)
-            .cloned()
+        let inner = self.inner.borrow();
+        inner.results.get(inner.selected).cloned()
     }
 
     fn launch(&self, item: &Item) {
@@ -1123,13 +1146,13 @@ impl App {
             if let Some(idx) = item.app_index {
                 if let Some(app) = self.app_infos.get(idx) {
                     if let Err(e) = app.launch(&[], None::<&gio::AppLaunchContext>) {
-                        eprintln!("spotlight: cannot launch {}: {e}", item.name);
+                        eprintln!("spotlight: cannot launch {}: {e}", item.display_name());
                     }
                 }
             }
             return;
         }
-        match glib::filename_to_uri(&item.path, None) {
+        match glib::filename_to_uri(&*item.path, None) {
             Ok(uri) => {
                 if let Err(e) =
                     gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
@@ -1147,7 +1170,6 @@ fn main() {
     if notify_existing(&path) {
         return;
     }
-
     gtk::init().expect("spotlight: failed to init GTK");
 
     let toggle_rx = start_server(path);
@@ -1201,7 +1223,7 @@ mod tests {
         assert_eq!(out.len(), 3);
         // app bonus puts the app first; dotfile penalty puts .chrome last
         assert_eq!(out[0].kind, Kind::App);
-        assert_eq!(out[2].name, ".chrome");
+        assert_eq!(out[2].display_name(), ".chrome");
     }
 
     #[test]
@@ -1213,7 +1235,7 @@ mod tests {
         ];
         let out = search_items(&items, "main rs", "/home/u");
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].name, "main.rs");
+        assert_eq!(out[0].display_name(), "main.rs");
 
         let out = search_items(&items, "~/code/main", "/home/u");
         assert!(!out.is_empty());
@@ -1263,13 +1285,15 @@ mod tests {
         for pair in out.windows(2) {
             let (a, b) = (&pair[0], &pair[1]);
             assert!(
-                a.name.len() < b.name.len() || (a.name.len() == b.name.len() && a.name < b.name),
+                a.display_name().len() < b.display_name().len()
+                    || (a.display_name().len() == b.display_name().len()
+                        && a.display_name() < b.display_name()),
                 "out of order: {} before {}",
-                a.name,
-                b.name
+                a.display_name(),
+                b.display_name()
             );
         }
-        assert_eq!(out[0].name, "file0");
+        assert_eq!(out[0].display_name(), "file0");
     }
     #[test]
     #[ignore = "bench needs a display: cargo test -- --ignored"]
@@ -1288,12 +1312,15 @@ mod tests {
         let ctx = glib::MainContext::default();
         while ctx.iteration(false) {}
         assert_eq!(app.inner.borrow().results.len(), 2);
-        assert_eq!(app.listbox.children().len(), 2);
+        assert_eq!(app.canvas.size_request().1, 2 * ROW_HEIGHT);
         assert_eq!(
             app.hint.text(),
             "Up/Down navigate    Enter open    Esc close"
         );
-        assert_eq!(app.selected_item().expect("selection").name, "chrome");
+        assert_eq!(
+            app.selected_item().expect("selection").display_name(),
+            "chrome"
+        );
         app.show_window();
         assert_eq!(app.entry.text(), "");
         app.inner.borrow_mut().index = (0..200)
@@ -1306,11 +1333,19 @@ mod tests {
             })
             .collect();
         app.render("file");
+        let surface =
+            gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 720, 432).unwrap();
+        let cr = gtk::cairo::Context::new(&surface).unwrap();
         let start = Instant::now();
         for i in 0..30 {
             app.render(["file", "file1", "file12"][i % 3]);
+            app.draw_rows(&app.canvas, &cr);
         }
         let render_avg = start.elapsed() / 30;
+        eprintln!(
+            "draws after alternating: {}",
+            DRAW_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+        );
         eprintln!("render 60 rows avg: {render_avg:?}");
         let typed = [
             "f", "fi", "fil", "file", "file1", "file12", "file123", "file1234",
@@ -1318,22 +1353,45 @@ mod tests {
         let start = Instant::now();
         for i in 0..32 {
             app.render(typed[i % typed.len()]);
+            app.draw_rows(&app.canvas, &cr);
         }
         let typing_avg = start.elapsed() / 32;
+        eprintln!(
+            "draws after typing: {}",
+            DRAW_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+        );
         eprintln!("render typing seq avg: {typing_avg:?}");
         app.render("file12");
         {
             let inner = app.inner.borrow();
-            assert_eq!(app.listbox.children().len(), inner.results.len());
-            assert_eq!(inner.live_rows.len(), inner.results.len());
-            for (i, w) in inner.live_rows.iter().enumerate() {
-                assert_eq!(w.title.text(), inner.results[i].name.as_str());
-                let gtk_row = app
-                    .listbox
-                    .row_at_index(i as i32)
-                    .expect("gtk row at index");
-                assert_eq!(gtk_row.as_ptr(), w.row.as_ptr());
-            }
+            assert_eq!(
+                app.canvas.size_request().1,
+                inner.results.len() as i32 * ROW_HEIGHT
+            );
+            assert_eq!(app.selected_item(), inner.results.first().cloned());
+            assert_eq!(inner.selected, 0);
         }
+        app.move_selection(1);
+        assert_eq!(app.inner.borrow().selected, 1);
+    }
+    #[test]
+    #[ignore = "bench: cargo test -- --ignored"]
+    fn mem_estimate() {
+        let files = load_files(&home_dir(), &user_name());
+        let items: Vec<Item> = files
+            .into_iter()
+            .map(|(k, n, p)| Item::new(k, n, p, None))
+            .collect();
+        let string_bytes: usize = items.iter().map(|i| i.path.len() + i.lower.len()).sum();
+        let vec_bytes = items.capacity() * std::mem::size_of::<Item>();
+        eprintln!(
+            "index items={} item_struct={}B vec~{}KB string_caps~{}KB allocs={} malloc_overhead~{}KB",
+            items.len(),
+            std::mem::size_of::<Item>(),
+            vec_bytes / 1024,
+            string_bytes / 1024,
+            items.len() * 2,
+            items.len() * 2 * 16 / 1024,
+        );
     }
 }
